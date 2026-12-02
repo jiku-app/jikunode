@@ -29,15 +29,15 @@ const (
 	// target from its own primary address.
 	ProtocolVersion = 1
 
-	// ProtocolVersionSeat is the seat-addressed data-stream header: it names
-	// the IPv6 source the node must egress from (a Jiku egress-pool seat).
-	// Only a node that advertises CapabilitySeatDial may receive it.
-	ProtocolVersionSeat = 2
+	// ProtocolVersionSource is the source-addressed data-stream header: it
+	// names the IPv6 source the node must dial from. Only a node that
+	// advertises CapabilitySourceDial may receive it.
+	ProtocolVersionSource = 2
 
-	// CapabilitySeatDial is advertised in Hello by a node configured with pool
-	// prefixes (see ClientConfig.PoolPrefixes). A hub must not send a
-	// ProtocolVersionSeat header to a node that did not advertise it.
-	CapabilitySeatDial = "seat-dial"
+	// CapabilitySourceDial is advertised in Hello when ClientConfig.SourceDialer
+	// is set. A hub must not send a ProtocolVersionSource header to a node that
+	// did not advertise it.
+	CapabilitySourceDial = "source-dial"
 
 	// MaxControlMessageSize bounds one framed control message (or stream
 	// header). Rejected before allocation.
@@ -151,11 +151,11 @@ type StreamHeader struct {
 	TargetHost string `json:"target_host"`
 	TargetPort int    `json:"target_port"`
 	// SourceIPv6 is the IPv6 source the node must egress from. It is set
-	// exactly on a ProtocolVersionSeat header and empty on version 1.
+	// exactly on a ProtocolVersionSource header and empty on version 1.
 	SourceIPv6 string `json:"source_ipv6,omitempty"`
 }
 
-// Source returns the seat source address of a seat-addressed header and
+// Source returns the source address of a source-addressed header and
 // rejects anything that is not a global IPv6 unicast address.
 func (h *StreamHeader) Source() (net.IP, error) {
 	ip := net.ParseIP(h.SourceIPv6)
@@ -293,12 +293,12 @@ func (h *StreamHeader) Validate() error {
 		if h.SourceIPv6 != "" {
 			return errors.New("tunnel: version 1 stream header must not carry a source address")
 		}
-	case ProtocolVersionSeat:
+	case ProtocolVersionSource:
 		if _, err := h.Source(); err != nil {
 			return err
 		}
 	default:
-		return fmt.Errorf("tunnel: stream header version %d not supported (want %d or %d)", h.V, ProtocolVersion, ProtocolVersionSeat)
+		return fmt.Errorf("tunnel: stream header version %d not supported (want %d or %d)", h.V, ProtocolVersion, ProtocolVersionSource)
 	}
 	if h.TargetHost == "" || len(h.TargetHost) > 253 {
 		return errors.New("tunnel: stream header target host must be 1..253 characters")

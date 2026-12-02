@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"net/netip"
 	"sync"
 	"time"
 
@@ -373,16 +372,17 @@ const (
 	DialFailed
 	// DialTimeout: the dial timed out.
 	DialTimeout
-	// DialNoIPv6: a seat dial found no IPv6 address for the target.
+	// DialNoIPv6: a source-addressed dial found no IPv6 address for the target.
 	DialNoIPv6
-	// DialSeatRefused: the requested seat source is not inside this node's pool.
-	DialSeatRefused
+	// DialSourceRefused: the node cannot or will not dial from the requested
+	// source address.
+	DialSourceRefused
 )
 
 // DialRejectedError is returned when the node refused the dial. It wraps
 // contract.ErrNodeDialFailed, so every existing egress classification still
 // applies, and carries the wire code so a caller can tell a permanent
-// condition (DialNoIPv6, DialSeatRefused) from a transport failure.
+// condition (DialNoIPv6, DialSourceRefused) from a transport failure.
 type DialRejectedError struct{ Code DialCode }
 
 func (e *DialRejectedError) Error() string {
@@ -393,22 +393,23 @@ func (e *DialRejectedError) Error() string {
 func (e *DialRejectedError) Unwrap() error { return contract.ErrNodeDialFailed }
 
 // OpenStream opens a data stream and writes the stream header. The target
-// host travels the wire but is never logged. ctx bounds the open: yamux has
+// host travels the wire; only a refused or failed dial is logged by the node.
+// ctx bounds the open: yamux has
 // no context-aware open, so the open is raced against ctx; if ctx wins the
 // late open (if any) is closed when it completes.
 func (s *ServerSession) OpenStream(ctx context.Context, host string, port int) (net.Conn, error) {
 	return s.openStream(ctx, &StreamHeader{V: ProtocolVersion, TargetHost: host, TargetPort: port})
 }
 
-// OpenStreamFrom opens a seat-addressed data stream: the node must egress from
-// source, an address inside one of its configured pool prefixes. A node that
-// did not advertise CapabilitySeatDial rejects it with DialSeatRefused, which
-// is why the caller must check the hello capabilities first.
+// OpenStreamFrom opens a source-addressed data stream: the node must dial from
+// source. A node that did not advertise CapabilitySourceDial rejects it with
+// DialSourceRefused, which is why the caller must check the hello
+// capabilities first.
 func (s *ServerSession) OpenStreamFrom(ctx context.Context, host string, port int, source net.IP) (net.Conn, error) {
 	if source == nil || source.To4() != nil || source.IsUnspecified() {
-		return nil, fmt.Errorf("%w: seat source must be an IPv6 address", contract.ErrNodeDialFailed)
+		return nil, fmt.Errorf("%w: source must be an IPv6 address", contract.ErrNodeDialFailed)
 	}
-	return s.openStream(ctx, &StreamHeader{V: ProtocolVersionSeat, TargetHost: host, TargetPort: port, SourceIPv6: source.String()})
+	return s.openStream(ctx, &StreamHeader{V: ProtocolVersionSource, TargetHost: host, TargetPort: port, SourceIPv6: source.String()})
 }
 
 func (s *ServerSession) openStream(ctx context.Context, hdr *StreamHeader) (net.Conn, error) {
@@ -477,6 +478,14 @@ func (s *ServerSession) Close() error { return s.ys.Close() }
 
 // ---- node side ---------------------------------------------------------------
 
+// SourceDialer dials host:port from a hub-chosen source address. It is provided
+// by an embedding agent; the public node never sets it. An implementation
+// returns ErrNoIPv6 or ErrSourceRefused (or a *RefusedAddrError from
+// DialPolicy.ResolveChecked) so the session reports the matching wire code.
+type SourceDialer interface {
+	DialFrom(ctx context.Context, host string, port int, source net.IP) (net.Conn, error)
+}
+
 // ClientConfig configures the node side of a tunnel.
 type ClientConfig struct {
 	OnUpgrade func(context.Context, string, func(string) error) error
@@ -492,11 +501,12 @@ type ClientConfig struct {
 	ChallengeTimeout  time.Duration          // 0 => 10 s (challenge and ack reads)
 	Metrics           contract.TunnelMetrics // nil-safe
 	Logger            *slog.Logger           // nil => discard
-	// PoolPrefixes lists the IPv6 prefixes this node may egress from when the
-	// hub asks for a seat (a ProtocolVersionSeat stream header). Empty means
-	// this is not a pool node: it advertises no CapabilitySeatDial and refuses
-	// every seat dial, so a compromised hub cannot make it spoof an address.
-	PoolPrefixes []netip.Prefix
+	// SourceDialer serves source-addressed streams (a ProtocolVersionSource
+	// header). When set, the node advertises CapabilitySourceDial. Nil means
+	// the node advertises nothing and refuses every source-addressed stream
+	// with DialSourceRefused, so a hub can never make it dial from another
+	// address.
+	SourceDialer SourceDialer
 }
 
 // ClientSession is the node side of one tunnel connection.
@@ -747,10 +757,10 @@ func (s *ClientSession) serveStreams(ctx context.Context) error {
 	}
 }
 
-// handleStream reads one stream header (10 s deadline), dials the target
-// through the DialPolicy and copies bytes both ways with half-close
-// propagation. A seat-addressed header additionally requires a source inside
-// this node's pool prefixes. On any error the stream is closed.
+// handleStream reads one stream header (10 s deadline), dials the target and
+// copies bytes both ways with half-close propagation. A plain header dials
+// through the DialPolicy; a source-addressed header is served only by the
+// configured SourceDialer. On any error the stream is closed.
 func (s *ClientSession) handleStream(ctx context.Context, stream *yamux.Stream) {
 	hdr, err := readStreamHeader(stream, s.headerTimeout())
 	if err != nil {
@@ -758,17 +768,19 @@ func (s *ClientSession) handleStream(ctx context.Context, stream *yamux.Stream) 
 		_ = stream.Close()
 		return
 	}
+	target := net.JoinHostPort(hdr.TargetHost, itoa(hdr.TargetPort))
 	var source net.IP
-	if hdr.V == ProtocolVersionSeat {
+	if hdr.V == ProtocolVersionSource {
 		source, err = hdr.Source()
-		if err == nil && !s.seatAllowed(source) {
-			s.logger().Info("tunnel: seat refused", "event", "seat_refused", "node_id", s.cfg.NodeID)
-			s.rejectStream(stream, DialSeatRefused)
-			return
-		}
 		if err != nil {
 			s.logger().Info("tunnel: stream header rejected", "event", "stream_header_rejected", "node_id", s.cfg.NodeID)
 			_ = stream.Close()
+			return
+		}
+		if s.cfg.SourceDialer == nil {
+			s.logger().Info("tunnel: source refused", "event", "source_refused", "node_id", s.cfg.NodeID,
+				"code", int(DialSourceRefused), "target", target)
+			s.rejectStream(stream, DialSourceRefused)
 			return
 		}
 	}
@@ -776,17 +788,12 @@ func (s *ClientSession) handleStream(ctx context.Context, stream *yamux.Stream) 
 	defer cancel()
 	conn, err := s.dialStream(dialCtx, hdr, source)
 	if err != nil {
-		s.logger().Info("tunnel: target refused", "event", "target_refused", "node_id", s.cfg.NodeID)
-		code := DialFailed
-		var refused *RefusedAddrError
-		switch {
-		case errors.As(err, &refused):
-			code = DialRefused
-		case errors.Is(err, ErrNoIPv6):
-			code = DialNoIPv6
-		case errors.Is(err, context.DeadlineExceeded):
-			code = DialTimeout
+		code := dialCode(err)
+		event, msg := "target_refused", "tunnel: target refused"
+		if code == DialSourceRefused {
+			event, msg = "source_refused", "tunnel: source refused"
 		}
+		s.logger().Info(msg, "event", event, "node_id", s.cfg.NodeID, "code", int(code), "target", target)
 		s.rejectStream(stream, code)
 		return
 	}
@@ -801,14 +808,29 @@ func (s *ClientSession) handleStream(ctx context.Context, stream *yamux.Stream) 
 	relay(s.ys.CloseChan(), stream, conn)
 }
 
-// dialStream dials the header target, binding the seat source when the header
-// is seat-addressed.
-func (s *ClientSession) dialStream(ctx context.Context, hdr *StreamHeader, source net.IP) (net.Conn, error) {
-	policy := s.policy()
-	if source == nil {
-		return policy.Dial(ctx, hdr.TargetHost, hdr.TargetPort)
+// dialCode maps a dial error to its wire code.
+func dialCode(err error) DialCode {
+	var refused *RefusedAddrError
+	switch {
+	case errors.As(err, &refused):
+		return DialRefused
+	case errors.Is(err, ErrNoIPv6):
+		return DialNoIPv6
+	case errors.Is(err, ErrSourceRefused):
+		return DialSourceRefused
+	case errors.Is(err, context.DeadlineExceeded):
+		return DialTimeout
 	}
-	return policy.DialFrom(ctx, hdr.TargetHost, hdr.TargetPort, source)
+	return DialFailed
+}
+
+// dialStream dials the header target: through the SourceDialer when the header
+// is source-addressed, otherwise through the DialPolicy.
+func (s *ClientSession) dialStream(ctx context.Context, hdr *StreamHeader, source net.IP) (net.Conn, error) {
+	if source != nil {
+		return s.cfg.SourceDialer.DialFrom(ctx, hdr.TargetHost, hdr.TargetPort, source)
+	}
+	return s.policy().Dial(ctx, hdr.TargetHost, hdr.TargetPort)
 }
 
 // rejectStream writes the dial-refused response and closes the stream.
@@ -820,27 +842,10 @@ func (s *ClientSession) rejectStream(stream *yamux.Stream, code DialCode) {
 
 // capabilities reports the wire capabilities this node advertises in Hello.
 func (s *ClientSession) capabilities() []string {
-	if len(s.cfg.PoolPrefixes) == 0 {
+	if s.cfg.SourceDialer == nil {
 		return nil
 	}
-	return []string{CapabilitySeatDial}
-}
-
-// seatAllowed reports whether src is inside one of the configured pool
-// prefixes. It is the node-side half of the seat invariant: a hub can pick a
-// seat address, but never an address this node was not told to use.
-func (s *ClientSession) seatAllowed(src net.IP) bool {
-	addr, ok := netip.AddrFromSlice(src)
-	if !ok {
-		return false
-	}
-	addr = addr.Unmap()
-	for _, p := range s.cfg.PoolPrefixes {
-		if p.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return []string{CapabilitySourceDial}
 }
 
 // readStreamHeader reads one framed stream header within timeout; V must be 1.
