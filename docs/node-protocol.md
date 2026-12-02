@@ -39,7 +39,7 @@ shape fails the session:
 
 | Message | Direction | Fields | Notes |
 |---|---|---|---|
-| `hello` | node → hub | `node_id` (canonical UUID), `version` (≤ 64 bytes), `nonce` (32 bytes), `heartbeat_seconds` (required integer, 5..300), `capabilities` (optional list) | must be the hub's first control read, within 5 s; invalid heartbeat interval closes the session. There is no `public_key` or `name`: both were registered at bind time. The only capability today is `seat-dial` (`tunnel.CapabilitySeatDial`), advertised by a pool node; unknown values are ignored |
+| `hello` | node → hub | `node_id` (canonical UUID), `version` (≤ 64 bytes), `nonce` (32 bytes), `heartbeat_seconds` (required integer, 5..300), `capabilities` (optional list) | must be the hub's first control read, within 5 s; invalid heartbeat interval closes the session. There is no `public_key` or `name`: both were registered at bind time. The only capability today is `source-dial` (`tunnel.CapabilitySourceDial`), advertised when the embedding agent provides a `tunnel.SourceDialer` (the supplier node never does); unknown values are ignored |
 | `challenge` | hub → node | `nonce` (32 bytes, crypto/rand) | issued through a per-hub `NonceLog` that refuses duplicate nonces |
 | `proof` | node → hub | `signature` (64 bytes) | ed25519 signature, below |
 | `heartbeat` | hub → node → hub | — | hub sends one each declared interval (`heartbeat_seconds`; CLI 10 s, mobile 60 s); node immediately echoes it; the handshake ack is not echoed. Either side fails after 3 intervals without the peer heartbeat/echo; RTT measures send-to-echo time. Heartbeat timeout follows this declared window. The separate hub presence lease is described below |
@@ -101,52 +101,49 @@ The hub opens one yamux stream per egress connection:
 3. The node answers with a 1-byte dial status within 5 s:
    `0x00` = connected; `0x01` = error, followed by one code byte
    (`tunnel.DialCode`): `1` refused by the destination policy, `2` dial
-   failed, `3` dial timeout, `4` a seat dial found no IPv6 address for the
-   target, `5` the requested seat source is outside this node's pool.
+   failed, `3` dial timeout, `4` a source-addressed dial found no IPv6 address for the
+   target, `5` the node cannot or will not dial from the requested source.
 4. On `0x00`, raw bytes flow in both directions until either side closes;
    half-closes propagate (EOF towards the hub half-closes the target and vice
    versa), and the session's close force-closes the target so a silent peer
    cannot pin a goroutine.
 
-The target host travels the wire (the node must know where to connect) but is
-never logged on either side.
+The target host travels the wire (the node must know where to connect). A
+successful dial is never logged; the node logs a refused or failed dial with
+its code and target.
 
-### Seat-addressed streams (`v: 2`)
+### Source-addressed streams (`v: 2`)
 
-A **pool node** is a node configured with `pool_prefixes` (its
-`ClientConfig.PoolPrefixes`); it advertises `seat-dial` in `hello`. The hub may
-then open a seat-addressed stream:
+A node whose embedding agent provides a `tunnel.SourceDialer`
+(`ClientConfig.SourceDialer`) advertises `source-dial` in `hello`. The hub may
+then open a source-addressed stream:
 
 `{"v":2,"target_host":"api.anthropic.com","target_port":443,"source_ipv6":"2600:70ff:a477:abcd::2"}`
 
-The node binds `source_ipv6` as the connection's local address, dials the
-**IPv6** answer of `target_host` (`tcp6`), and refuses with code `4`
-(`ErrNoIPv6`) instead of falling back to IPv4. `source_ipv6` must be a public
-IPv6 unicast address inside one of the node's configured pool prefixes;
-anything else is refused with code `5` before any resolution or dial, so a
-compromised hub cannot make a node spoof an address it was not told to use. A
-node that did not advertise `seat-dial` refuses every `v: 2` header the same
-way. A `v: 1` header must not carry `source_ipv6`.
+`source_ipv6` must be a public IPv6 unicast address; a header with any other
+value is malformed and closes the stream. The node hands host, port and source
+to the `SourceDialer`, which decides whether it may dial from that address. It
+reports its outcome with sentinel errors that the session maps to dial codes:
+`tunnel.ErrNoIPv6` → `4`, `tunnel.ErrSourceRefused` → `5`,
+`*tunnel.RefusedAddrError` → `1`, `context.DeadlineExceeded` → `3`, anything
+else → `2`. An implementation applies the destination policy by calling
+`DialPolicy.ResolveChecked`.
 
-A seat address is never assigned to an interface: the pool host makes the seat
-prefix locally deliverable with a local-table route, and the node sets
-`IPV6_FREEBIND` on the socket so `bind()` accepts it. The host therefore needs
-no `net.ipv6.ip_nonlocal_bind`. Off Linux the seat dial fails closed (no
-`IPV6_FREEBIND`), which is fine because every pool node is a Linux host.
+A node that did not advertise `source-dial` (no `SourceDialer`) refuses every
+`v: 2` header with code `5`. The supplier node never provides a `SourceDialer`.
+A `v: 1` header must not carry `source_ipv6`.
 
 Because the header version is part of the wire contract, the hub must send a
-`v: 2` header only after the hello advertised `seat-dial`; upgrade-first
-ordering still applies, so a pool node is upgraded before any seat-addressed
-dial is attempted.
+`v: 2` header only after the hello advertised `source-dial`.
 
 ## Node-side destination policy
 
 After DNS resolution the node refuses the dial when **any** resolved address
 is private, loopback, link-local, CGNAT (100.64.0.0/10), IPv6 ULA,
 unspecified, multicast or the IPv4 broadcast address
-(`tunnel.DialPolicy`). The same rule applies to a seat-addressed dial before
-the IPv6 answer is chosen, so a mixed answer is still refused whole. It then dials the **checked IP directly — never the
-hostname** — so the DNS answer cannot change between the check and the dial.
+(`tunnel.DialPolicy`). A `SourceDialer` applies the same rule through
+`DialPolicy.ResolveChecked`, so a mixed answer is refused whole. The node then
+dials the **checked IP directly — never the hostname** — so the DNS answer cannot change between the check and the dial.
 There is deliberately no host or port allowlist (owner decision); this
 post-resolution private-address refusal is the only node-side destination
 policy. The dial timeout is 10 s.
@@ -209,17 +206,7 @@ Supplier binding uses HTTP requests, no tunnel (HTTPS for non-loopback hubs):
    most 3 outstanding unechoed heartbeats; echoes lagging by more than 3
    intervals fail the session.
 
-Pool binding is operator-only: `jikunode bind --pool-secret-file PATH` reads
-and trims a file containing the hub's `JIKU_POOL_BIND_SECRET`. It uses the
-same challenge and nonce, but the bind request sends `pool_secret` (1–256
-bytes) and an empty `code`. The signature covers `"jiku-bind-pool-proof-v1:" ||
-node_id || nonce || public_key || pool_secret`, with the same field encodings
-as the supplier proof. A bad or unconfigured secret is refused. The secret
-is not stored in `config.json`; configure the node's IPv6 `pool_prefixes`
-there separately. Binding and rebinding preserve any existing list.
-
-Node-side order (`nodeagent.Bind`, `nodeagent.BindPool`): validate the bind
-credential locally (no network on
+Node-side order (`nodeagent.Bind`): validate the binding code locally (no network on
 failure) -> create the identity offline if missing (exclusive atomic create, so
 the idle service and the CLI never overwrite each other; the loser reloads the
 winner's files) -> discover the hub only when no hub URL was given -> challenge
